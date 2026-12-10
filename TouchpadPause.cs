@@ -16,6 +16,8 @@ sealed class TouchpadPause : ApplicationContext
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly System.Windows.Forms.Timer idle = new System.Windows.Forms.Timer { Interval = 500 };
     readonly ToolStripMenuItem enabled = new ToolStripMenuItem("Enabled") { Checked = true };
+    readonly ToolStripMenuItem quiet = new ToolStripMenuItem("Quiet mode");
+    readonly SynapticsPad synaptics;
     readonly KeyboardActivity keyboard;
     bool paused;
 
@@ -40,6 +42,19 @@ sealed class TouchpadPause : ApplicationContext
         idle.Tick += delegate { Restore(); };
         enabled.Click += delegate { enabled.Checked = !enabled.Checked; if (!enabled.Checked) Restore(); };
         menu.Items.Add(enabled);
+        synaptics = SynapticsPad.Open();
+        if (synaptics != null)
+        {
+            const string preferences = @"HKEY_CURRENT_USER\Software\TouchpadPause";
+            quiet.Checked = Equals(Registry.GetValue(preferences, "QuietMode", 1) ?? 1, 1);
+            quiet.Click += delegate {
+                Restore();
+                if (paused) return;
+                quiet.Checked = !quiet.Checked;
+                Registry.SetValue(preferences, "QuietMode", quiet.Checked ? 1 : 0);
+            };
+            menu.Items.Add(quiet);
+        }
         var startup = new ToolStripMenuItem("Start with Windows");
         menu.Items.Add(startup);
         string command = "\"" + Application.ExecutablePath + "\"";
@@ -67,7 +82,16 @@ sealed class TouchpadPause : ApplicationContext
         if (!paused)
         {
             if (Pad.ShortcutHeld()) return;
-            paused = Pad.SetEnabled(false);
+            if (quiet.Checked)
+            {
+                if ((Pad.State() & 8) == 0) return;
+                try { synaptics.Acquire(); paused = true; }
+                catch (SystemException) {
+                    enabled.Checked = false;
+                    tray.ShowBalloonTip(4000, Name, "Driver capture is unavailable. Clear Quiet mode and enable again to use the Windows switch.", ToolTipIcon.Warning);
+                }
+            }
+            else paused = Pad.SetEnabled(false);
         }
         if (paused) { idle.Stop(); idle.Start(); }
     }
@@ -76,7 +100,12 @@ sealed class TouchpadPause : ApplicationContext
     {
         idle.Stop();
         if (!paused) return;
-        if ((Pad.State() & 8) != 0 || Pad.SetEnabled(true)) paused = false;
+        if (quiet.Checked)
+        {
+            try { synaptics.Release(); paused = false; }
+            catch (SystemException) { idle.Start(); }
+        }
+        else if ((Pad.State() & 8) != 0 || Pad.SetEnabled(true)) paused = false;
         else idle.Start(); // Retry if Windows temporarily rejects the shortcut.
     }
 
@@ -86,6 +115,7 @@ sealed class TouchpadPause : ApplicationContext
         {
             keyboard.DestroyHandle();
             Restore();
+            if (synaptics != null) synaptics.Dispose();
             idle.Dispose();
             tray.Dispose();
             menu.Dispose();
@@ -93,6 +123,47 @@ sealed class TouchpadPause : ApplicationContext
         base.Dispose(disposing);
     }
 
+}
+
+sealed class SynapticsPad : IDisposable
+{
+    dynamic api, device;
+
+    public static SynapticsPad Open()
+    {
+        var pad = new SynapticsPad();
+        try {
+            var apiType = Type.GetTypeFromProgID("SynCtrl.SynAPICtrl");
+            var deviceType = Type.GetTypeFromProgID("SynCtrl.SynDeviceCtrl");
+            if (apiType == null || deviceType == null) return null;
+            pad.api = Activator.CreateInstance(apiType);
+            pad.api.Initialize();
+            int handle = pad.api.FindDevice(0, 2, -1); // First Synaptics touchpad.
+            if (handle >= 0)
+            {
+                pad.device = Activator.CreateInstance(deviceType);
+                pad.device.Select(handle);
+                pad.device.Activate();
+                return pad;
+            }
+        } catch (SystemException) { }
+        pad.Dispose();
+        return null;
+    }
+
+    public void Acquire() { device.Acquire(0); }
+    public void Release() { device.Unacquire(); }
+
+    public void Dispose()
+    {
+        if (device != null)
+        {
+            try { device.Deactivate(); } catch (SystemException) { }
+            Marshal.FinalReleaseComObject((object)device);
+            device = null;
+        }
+        if (api != null) { Marshal.FinalReleaseComObject((object)api); api = null; }
+    }
 }
 
 sealed class KeyboardActivity : NativeWindow
