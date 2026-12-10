@@ -15,10 +15,12 @@ sealed class TouchpadPause : ApplicationContext
     readonly NotifyIcon tray = new NotifyIcon();
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly System.Windows.Forms.Timer idle = new System.Windows.Forms.Timer { Interval = 500 };
+    readonly Stopwatch clock = Stopwatch.StartNew();
     readonly ToolStripMenuItem enabled = new ToolStripMenuItem("Enabled") { Checked = true };
     readonly ToolStripMenuItem quiet = new ToolStripMenuItem("Quiet mode");
     readonly SynapticsPad synaptics;
     readonly KeyboardActivity keyboard;
+    long retryCaptureAfter;
     bool paused;
 
     [STAThread]
@@ -40,7 +42,11 @@ sealed class TouchpadPause : ApplicationContext
             throw new InvalidOperationException("A Windows Precision Touchpad is required.");
         keyboard = new KeyboardActivity(OnTyping);
         idle.Tick += delegate { Restore(); };
-        enabled.Click += delegate { enabled.Checked = !enabled.Checked; if (!enabled.Checked) Restore(); };
+        enabled.Click += delegate {
+            enabled.Checked = !enabled.Checked;
+            tray.Text = Name;
+            if (!enabled.Checked) Restore();
+        };
         menu.Items.Add(enabled);
         synaptics = SynapticsPad.Open();
         if (synaptics != null)
@@ -51,6 +57,7 @@ sealed class TouchpadPause : ApplicationContext
                 Restore();
                 if (paused) return;
                 quiet.Checked = !quiet.Checked;
+                tray.Text = Name;
                 Registry.SetValue(preferences, "QuietMode", quiet.Checked ? 1 : 0);
             };
             menu.Items.Add(quiet);
@@ -84,11 +91,16 @@ sealed class TouchpadPause : ApplicationContext
             if (Pad.ShortcutHeld()) return;
             if (quiet.Checked)
             {
-                if ((Pad.State() & 8) == 0) return;
-                try { synaptics.Acquire(); paused = true; }
+                if (clock.ElapsedMilliseconds < retryCaptureAfter || (Pad.State() & 8) == 0) return;
+                try {
+                    synaptics.Acquire();
+                    paused = true;
+                    tray.Text = Name;
+                }
                 catch (SystemException) {
-                    enabled.Checked = false;
-                    tray.ShowBalloonTip(4000, Name, "Driver capture is unavailable. Clear Quiet mode and enable again to use the Windows switch.", ToolTipIcon.Warning);
+                    // A busy driver can accept capture again on a later keystroke.
+                    retryCaptureAfter = clock.ElapsedMilliseconds + 150;
+                    tray.Text = Name + " (waiting for touchpad)";
                 }
             }
             else paused = Pad.SetEnabled(false);
